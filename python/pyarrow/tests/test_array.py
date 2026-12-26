@@ -241,6 +241,27 @@ def test_to_numpy_unsupported_types():
 
 
 @pytest.mark.numpy
+@pytest.mark.parametrize('offset', [0, 1, 7, 8, 13])
+@pytest.mark.parametrize('length', [0, 1, 6, 7, 8, 9, 63, 64, 300])
+def test_to_numpy_boolean_slices(offset, length):
+    # Every byte value, so that each combination of eight bits is unpacked
+    values = np.unpackbits(np.arange(256, dtype=np.uint8), bitorder='little')
+    values = values.astype(np.bool_)
+    arr = pa.array(values)
+
+    result = arr.slice(offset, length).to_numpy(zero_copy_only=False)
+    assert result.dtype == np.bool_
+    np.testing.assert_array_equal(result, values[offset:offset + length])
+    # Each value is stored as 0 or 1
+    assert set(result.view(np.uint8)) <= {0, 1}
+
+    chunked = pa.chunked_array([arr.slice(offset, length), arr, arr.slice(length)])
+    expected = np.concatenate(
+        [values[offset:offset + length], values, values[length:]])
+    np.testing.assert_array_equal(chunked.to_numpy(), expected)
+
+
+@pytest.mark.numpy
 def test_to_numpy_writable():
     arr = pa.array(range(10))
     np_arr = arr.to_numpy()

@@ -22,6 +22,7 @@
 
 #include <cmath>
 #include <cstdint>
+#include <cstring>
 #include <iostream>
 #include <memory>
 #include <mutex>
@@ -38,7 +39,9 @@
 #include "arrow/table.h"
 #include "arrow/type.h"
 #include "arrow/type_traits.h"
+#include "arrow/util/bit_util.h"
 #include "arrow/util/checked_cast.h"
+#include "arrow/util/endian.h"
 #include "arrow/util/hashing.h"
 #include "arrow/util/int_util.h"
 #include "arrow/util/logging.h"
@@ -1519,6 +1522,29 @@ using Float16Writer = FloatWriter<NPY_FLOAT16>;
 using Float32Writer = FloatWriter<NPY_FLOAT32>;
 using Float64Writer = FloatWriter<NPY_FLOAT64>;
 
+// Write each bit of a bitmap as a byte that is 0 or 1
+inline void UnpackBits(const uint8_t* bitmap, int64_t offset, int64_t length,
+                       uint8_t* out) {
+  int64_t i = 0;
+  // Bits before the first byte boundary
+  for (; i < length && (offset + i) % 8 != 0; ++i) {
+    out[i] = bit_util::GetBit(bitmap, offset + i);
+  }
+  const uint8_t* byte = bitmap + (offset + i) / 8;
+  for (; i + 8 <= length; i += 8, ++byte) {
+    // The multiplication copies the low 7 bits so that bit `k` lands on bit `8 * k`,
+    // where the mask picks it up. The top bit is added apart to avoid carries.
+    const uint64_t bits = *byte;
+    uint64_t unpacked = ((bits & 0x7F) * 0x0002040810204081ULL & 0x0101010101010101ULL) |
+                        (bits >> 7 << 56);
+    unpacked = bit_util::ToLittleEndian(unpacked);
+    std::memcpy(out + i, &unpacked, sizeof(unpacked));
+  }
+  for (; i < length; ++i) {
+    out[i] = bit_util::GetBit(bitmap, offset + i);
+  }
+}
+
 class BoolWriter : public TypedPandasWriter<NPY_BOOL> {
  public:
   using TypedPandasWriter<NPY_BOOL>::TypedPandasWriter;
@@ -1536,8 +1562,9 @@ class BoolWriter : public TypedPandasWriter<NPY_BOOL> {
     auto out_values = this->GetBlockColumnStart(rel_placement);
     for (int c = 0; c < data->num_chunks(); c++) {
       const auto& arr = checked_cast<const BooleanArray&>(*data->chunk(c));
-      for (int64_t i = 0; i < arr.length(); ++i) {
-        *out_values++ = static_cast<uint8_t>(arr.Value(i));
+      if (arr.length() > 0) {
+        UnpackBits(arr.values()->data(), arr.offset(), arr.length(), out_values);
+        out_values += arr.length();
       }
     }
     return Status::OK();

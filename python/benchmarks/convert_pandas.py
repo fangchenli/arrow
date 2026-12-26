@@ -34,7 +34,7 @@ class PandasConversionsBase(object):
 
 class PandasConversionsToArrow(PandasConversionsBase):
     param_names = ('size', 'dtype')
-    params = ((10, 10 ** 6), ('int64', 'float64', 'float64_nans', 'str'))
+    params = ((10, 10 ** 6), ('int64', 'float64', 'float64_nans', 'str', 'bool'))
 
     def time_from_series(self, n, dtype):
         pa.Table.from_pandas(self.data)
@@ -42,7 +42,7 @@ class PandasConversionsToArrow(PandasConversionsBase):
 
 class PandasConversionsFromArrow(PandasConversionsBase):
     param_names = ('size', 'dtype')
-    params = ((10, 10 ** 6), ('int64', 'float64', 'float64_nans', 'str'))
+    params = ((10, 10 ** 6), ('int64', 'float64', 'float64_nans', 'str', 'bool'))
 
     def setup(self, n, dtype):
         super(PandasConversionsFromArrow, self).setup(n, dtype)
