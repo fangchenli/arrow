@@ -15,6 +15,7 @@
 // specific language governing permissions and limitations
 // under the License.
 
+#include <algorithm>
 #include <cstdint>
 #include <cstring>
 #include <limits>
@@ -24,7 +25,9 @@
 
 #include "arrow/array/builder_primitive.h"
 #include "arrow/array/concatenate.h"
+#include "arrow/array/util.h"
 #include "arrow/buffer_builder.h"
+#include "arrow/chunk_resolver.h"
 #include "arrow/chunked_array.h"
 #include "arrow/compute/api_vector.h"
 #include "arrow/compute/kernels/codegen_internal.h"
@@ -41,6 +44,7 @@
 #include "arrow/util/bit_block_counter.h"
 #include "arrow/util/bit_run_reader.h"
 #include "arrow/util/bit_util.h"
+#include "arrow/util/bitmap_ops.h"
 #include "arrow/util/fixed_width_internal.h"
 #include "arrow/util/int_util.h"
 #include "arrow/util/logging_internal.h"
@@ -511,6 +515,145 @@ Status ExtensionTake(KernelContext* ctx, const ExecSpan& batch, ExecResult* out)
 }
 
 // ----------------------------------------------------------------------
+// Take a few values from many chunks
+
+// About how many bytes concatenating the chunks would copy, or 0 for the types that are
+// not taken from each chunk apart.
+int64_t EstimateConcatenationSize(const ChunkedArray& values) {
+  const DataType* type = values.type().get();
+  while (type->id() == Type::EXTENSION) {
+    type = checked_cast<const ExtensionType&>(*type).storage_type().get();
+  }
+  auto with_data = [&](auto offset) {
+    using OffsetType = decltype(offset);
+    int64_t size = values.length() * static_cast<int64_t>(sizeof(OffsetType));
+    for (const auto& chunk : values.chunks()) {
+      if (chunk->length() > 0) {
+        const auto* offsets = chunk->data()->GetValues<OffsetType>(1);
+        size += static_cast<int64_t>(offsets[chunk->length()] - offsets[0]);
+      }
+    }
+    return size;
+  };
+  if (is_binary_like(type->id())) {
+    return with_data(int32_t{});
+  }
+  if (is_large_binary_like(type->id())) {
+    return with_data(int64_t{});
+  }
+  if (is_fixed_width(type->id())) {
+    const auto& fixed_width_type = checked_cast<const FixedWidthType&>(*type);
+    return bit_util::BytesForBits(values.length() * fixed_width_type.bit_width());
+  }
+  return 0;
+}
+
+// Taking from each chunk apart has its own costs: finding the chunk of each index (in
+// random order, a cache-unfriendly binary search), one kernel call per chunk, and a
+// second take that restores the order. These constants give them as a number of bytes
+// that can be copied in the same time. They are rather high, so that whatever took the
+// concatenating path before and gains little keeps it. Small inputs always do, as they
+// are copied from cache.
+constexpr int64_t kChunkedTakeCostPerIndex = 512;
+constexpr int64_t kChunkedTakeCostPerCall = 16 * 1024;
+constexpr int64_t kChunkedTakeMinConcatenationSize = 1024 * 1024;
+
+bool ShouldTakeFromEachChunk(const ChunkedArray& values, const DataType& indices_type,
+                             int64_t num_indices, int num_indices_chunks) {
+  if (values.num_chunks() <= 1 || num_indices == 0 || !is_integer(indices_type.id())) {
+    return false;
+  }
+  const int64_t num_calls = std::min(
+      num_indices, static_cast<int64_t>(values.num_chunks()) * num_indices_chunks);
+  const int64_t cost = kChunkedTakeMinConcatenationSize +
+                       num_indices * kChunkedTakeCostPerIndex +
+                       num_calls * kChunkedTakeCostPerCall;
+  return cost < EstimateConcatenationSize(values);
+}
+
+// The non-null indices, grouped by the chunk of the values that they fall in.
+struct IndicesByChunk {
+  // The indices of chunk `i` are at [chunk_offsets[i], chunk_offsets[i + 1])
+  std::vector<int64_t> chunk_offsets;
+  // Positions relative to the start of each chunk
+  std::shared_ptr<Buffer> indices_in_chunk;
+  // Where each of the original indices went. Undefined for null indices, and nullptr
+  // if nothing moved and no index is null.
+  std::shared_ptr<Buffer> positions;
+};
+
+template <typename IndexCType>
+Result<IndicesByChunk> GroupIndicesByChunk(const ChunkResolver& resolver,
+                                           const ArraySpan& indices, MemoryPool* pool) {
+  const int64_t length = indices.length;
+  const auto* values = indices.GetValues<IndexCType>(1);
+  const bool has_nulls = indices.GetNullCount() > 0;
+
+  TypedBufferBuilder<ChunkLocation> locations(pool);
+  RETURN_NOT_OK(locations.Reserve(length));
+  IndicesByChunk result;
+  // The count of chunk `i` goes to `i + 1`, so that a running sum gives the offsets
+  result.chunk_offsets.resize(resolver.num_chunks() + 1, 0);
+  bool in_order = !has_nulls;
+  ChunkLocation location;
+  for (int64_t i = 0; i < length; ++i) {
+    if (!has_nulls || indices.IsValid(i)) {
+      const auto next =
+          resolver.ResolveWithHint(static_cast<int64_t>(values[i]), /*hint=*/location);
+      in_order &= next.chunk_index >= location.chunk_index;
+      location = next;
+      ++result.chunk_offsets[location.chunk_index + 1];
+    }
+    locations.UnsafeAppend(location);
+  }
+  for (size_t i = 1; i < result.chunk_offsets.size(); ++i) {
+    result.chunk_offsets[i] += result.chunk_offsets[i - 1];
+  }
+
+  const int64_t num_valid = result.chunk_offsets.back();
+  ARROW_ASSIGN_OR_RAISE(result.indices_in_chunk,
+                        AllocateBuffer(num_valid * sizeof(int64_t), pool));
+  auto* indices_in_chunk = result.indices_in_chunk->mutable_data_as<int64_t>();
+  if (in_order) {
+    for (int64_t i = 0; i < length; ++i) {
+      indices_in_chunk[i] = locations.data()[i].index_in_chunk;
+    }
+    return result;
+  }
+  ARROW_ASSIGN_OR_RAISE(result.positions, AllocateBuffer(length * sizeof(int64_t), pool));
+  auto* positions = result.positions->mutable_data_as<int64_t>();
+  std::vector<int64_t> next_position = result.chunk_offsets;
+  for (int64_t i = 0; i < length; ++i) {
+    if (!has_nulls || indices.IsValid(i)) {
+      const auto& [chunk_index, index_in_chunk] = locations.data()[i];
+      const int64_t position = next_position[chunk_index]++;
+      indices_in_chunk[position] = index_in_chunk;
+      positions[i] = position;
+    } else {
+      positions[i] = 0;
+    }
+  }
+  return result;
+}
+
+Result<IndicesByChunk> GroupIndicesByChunk(const ChunkResolver& resolver,
+                                           const ArraySpan& indices, MemoryPool* pool) {
+  // Indices are not negative (see CheckIndexBounds), so signed ones can be read as
+  // unsigned.
+  switch (indices.type->byte_width()) {
+    case 1:
+      return GroupIndicesByChunk<uint8_t>(resolver, indices, pool);
+    case 2:
+      return GroupIndicesByChunk<uint16_t>(resolver, indices, pool);
+    case 4:
+      return GroupIndicesByChunk<uint32_t>(resolver, indices, pool);
+    default:
+      DCHECK_EQ(indices.type->byte_width(), 8);
+      return GroupIndicesByChunk<uint64_t>(resolver, indices, pool);
+  }
+}
+
+// ----------------------------------------------------------------------
 // Take metafunction implementation
 
 // Shorthand naming of these functions
@@ -561,9 +704,65 @@ class TakeMetaFunction : public MetaFunction {
     return result.array();
   }
 
+  // Take from each chunk of `values` apart, then put the results in the order of
+  // `indices`. The work and the memory depend on the number of indices, not of values.
+  static Result<std::shared_ptr<ArrayData>> TakeFromEachChunk(
+      const ChunkedArray& values, const ChunkResolver& resolver, const ArrayData& indices,
+      const TakeOptions& options, ExecContext* ctx) {
+    if (options.boundscheck) {
+      RETURN_NOT_OK(CheckIndexBounds(indices, static_cast<uint64_t>(values.length())));
+    }
+    const auto no_boundscheck = TakeOptions::NoBoundsCheck();
+    ARROW_ASSIGN_OR_RAISE(auto by_chunk,
+                          GroupIndicesByChunk(resolver, indices, ctx->memory_pool()));
+
+    ArrayVector parts;
+    for (int i = 0; i < values.num_chunks(); ++i) {
+      const int64_t offset = by_chunk.chunk_offsets[i];
+      const int64_t length = by_chunk.chunk_offsets[i + 1] - offset;
+      if (length > 0) {
+        auto chunk_indices =
+            ArrayData::Make(int64(), length, {nullptr, by_chunk.indices_in_chunk},
+                            /*null_count=*/0, offset);
+        ARROW_ASSIGN_OR_RAISE(
+            auto part, TakeAAA({values.chunk(i), chunk_indices}, no_boundscheck, ctx));
+        parts.push_back(MakeArray(std::move(part)));
+      }
+    }
+    if (parts.empty()) {
+      // All indices are null
+      ARROW_ASSIGN_OR_RAISE(
+          auto nulls, MakeArrayOfNull(values.type(), indices.length, ctx->memory_pool()));
+      return nulls->data();
+    }
+    std::shared_ptr<Array> taken = parts[0];
+    if (parts.size() > 1) {
+      ARROW_ASSIGN_OR_RAISE(taken, Concatenate(parts, ctx->memory_pool()));
+    }
+    if (by_chunk.positions == nullptr) {
+      return taken->data();
+    }
+
+    std::shared_ptr<Buffer> validity;
+    if (indices.GetNullCount() > 0) {
+      ARROW_ASSIGN_OR_RAISE(validity, arrow::internal::CopyBitmap(
+                                          ctx->memory_pool(), indices.buffers[0]->data(),
+                                          indices.offset, indices.length));
+    }
+    auto positions = ArrayData::Make(int64(), indices.length,
+                                     {std::move(validity), by_chunk.positions},
+                                     indices.GetNullCount());
+    return TakeAAA({std::move(taken), std::move(positions)}, no_boundscheck, ctx);
+  }
+
   static Result<std::shared_ptr<ArrayData>> TakeCAA(
       const std::shared_ptr<ChunkedArray>& values, const Array& indices,
       const TakeOptions& options, ExecContext* ctx) {
+    if (ShouldTakeFromEachChunk(*values, *indices.type(), indices.length(),
+                                /*num_indices_chunks=*/1)) {
+      return TakeFromEachChunk(*values, ChunkResolver(values->chunks()), *indices.data(),
+                               options, ctx);
+    }
     ARROW_ASSIGN_OR_RAISE(auto values_array,
                           ChunkedArrayAsArray(values, ctx->memory_pool()));
     std::vector<Datum> args = {std::move(values_array), indices};
@@ -581,6 +780,18 @@ class TakeMetaFunction : public MetaFunction {
       const std::shared_ptr<ChunkedArray>& values,
       const std::shared_ptr<ChunkedArray>& indices, const TakeOptions& options,
       ExecContext* ctx) {
+    if (ShouldTakeFromEachChunk(*values, *indices->type(), indices->length(),
+                                indices->num_chunks())) {
+      const ChunkResolver resolver(values->chunks());
+      ArrayVector new_chunks(indices->num_chunks());
+      for (int i = 0; i < indices->num_chunks(); i++) {
+        ARROW_ASSIGN_OR_RAISE(
+            auto chunk, TakeFromEachChunk(*values, resolver, *indices->chunk(i)->data(),
+                                          options, ctx));
+        new_chunks[i] = MakeArray(std::move(chunk));
+      }
+      return std::make_shared<ChunkedArray>(std::move(new_chunks), values->type());
+    }
     // XXX: for every chunk in indices, values are gathered from all chunks in values to
     // form a new chunk in the result. Performing this concatenation is not ideal, but
     // greatly simplifies the implementation before something more efficient is

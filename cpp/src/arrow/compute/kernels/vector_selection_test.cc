@@ -28,6 +28,8 @@
 #include "arrow/chunked_array.h"
 #include "arrow/compute/api.h"
 #include "arrow/compute/kernels/test_util_internal.h"
+#include "arrow/extension/uuid.h"
+#include "arrow/memory_pool.h"
 #include "arrow/scalar.h"
 #include "arrow/table.h"
 #include "arrow/testing/builder.h"
@@ -2213,6 +2215,135 @@ TEST(TestTakeKernelWithChunkedIndices, TakeChunkedArray) {
     ASSERT_RAISES(IndexError, TakeCCC(int_ty, {}, {"[0]"}).Value(&chunked_arr));
     ASSERT_RAISES(IndexError, TakeCCC(int_ty, {"[]"}, {"[0]"}).Value(&chunked_arr));
   }
+}
+
+// Few indices into many chunks: values are taken from each chunk apart, without
+// concatenating the chunks first.
+class TestTakeKernelFewFromManyChunks : public ::testing::Test {
+ protected:
+  // Chunks of different lengths, some of them empty, most of them with an offset
+  static std::shared_ptr<ChunkedArray> Split(const std::shared_ptr<Array>& values) {
+    ArrayVector chunks;
+    int64_t offset = 0;
+    for (int i = 1; offset < values->length(); ++i) {
+      const int64_t length =
+          (i % 4 == 0) ? 0
+                       : std::min(values->length() - offset, i * values->length() / 40);
+      chunks.push_back(values->Slice(offset, length));
+      offset += length;
+    }
+    return std::make_shared<ChunkedArray>(std::move(chunks));
+  }
+
+  static void Check(const std::shared_ptr<ChunkedArray>& values,
+                    const std::shared_ptr<Array>& indices, int64_t max_memory) {
+    ASSERT_OK_AND_ASSIGN(auto concatenated, Concatenate(values->chunks()));
+    ASSERT_OK_AND_ASSIGN(auto expected, TakeAAA(*concatenated, *indices));
+
+    ProxyMemoryPool pool(default_memory_pool());
+    ExecContext ctx(&pool);
+    ASSERT_OK_AND_ASSIGN(auto actual,
+                         Take(values, indices, TakeOptions::Defaults(), &ctx));
+    ValidateOutput(actual);
+    ASSERT_EQ(actual.chunked_array()->num_chunks(), 1);
+    AssertArraysEqual(*expected, *actual.chunked_array()->chunk(0), /*verbose=*/true);
+    // The chunks were not concatenated
+    ASSERT_LT(pool.max_memory(), max_memory);
+
+    auto chunked_indices = std::make_shared<ChunkedArray>(
+        ArrayVector{indices->Slice(0, 3), indices->Slice(3, 0), indices->Slice(3)});
+    ASSERT_OK_AND_ASSIGN(actual, Take(values, chunked_indices));
+    ValidateOutput(actual);
+    AssertChunkedEqual(
+        ChunkedArray({expected->Slice(0, 3), expected->Slice(3, 0), expected->Slice(3)}),
+        *actual.chunked_array());
+  }
+
+  void CheckAllIndices(const std::shared_ptr<Array>& values) {
+    auto chunked = Split(values);
+    const int64_t length = values->length();
+    constexpr int64_t kNumIndices = 100;
+    constexpr int64_t kMaxMemory = 512 * 1024;
+
+    for (const auto& type : {int32(), uint32(), int64(), uint64()}) {
+      ARROW_SCOPED_TRACE("index type = ", *type);
+      for (const double null_probability : {0.0, 0.2, 1.0}) {
+        ARROW_SCOPED_TRACE("index null probability = ", null_probability);
+        auto random = rng_.Int64(kNumIndices + 5, 0, length - 1, null_probability);
+        ASSERT_OK_AND_ASSIGN(auto sorted_positions, SortIndices(*random));
+        ASSERT_OK_AND_ASSIGN(auto sorted, TakeAAA(*random, *sorted_positions));
+        for (const auto& indices : {random, sorted}) {
+          ASSERT_OK_AND_ASSIGN(auto cast, Cast(*indices, type));
+          Check(chunked, cast, kMaxMemory);
+          Check(chunked, cast->Slice(5), kMaxMemory);
+        }
+      }
+    }
+    for (const auto& type : {int8(), uint8(), int16(), uint16()}) {
+      ARROW_SCOPED_TRACE("index type = ", *type);
+      Check(chunked, ArrayFromJSON(type, "[127, 0, null, 3, 3, 1]"), kMaxMemory);
+    }
+    // The first and the last value, and a repeated one
+    Check(chunked,
+          ArrayFromJSON(int64(), "[" + std::to_string(length - 1) + ", 0, 0, 0]"),
+          kMaxMemory);
+
+    for (const auto& bad : {std::to_string(length), std::string("-1")}) {
+      auto indices = ArrayFromJSON(int64(), "[0, " + bad + "]");
+      ASSERT_RAISES(IndexError, TakeCAC(chunked, indices));
+      ASSERT_RAISES(IndexError,
+                    TakeCCC(chunked, std::make_shared<ChunkedArray>(indices)));
+    }
+    ASSERT_RAISES(NotImplemented,
+                  TakeCAC(chunked, ArrayFromJSON(float64(), "[0.0, 1.0]")));
+  }
+
+  random::RandomArrayGenerator rng_{42};
+};
+
+TEST_F(TestTakeKernelFewFromManyChunks, FixedWidth) {
+  for (const double null_probability : {0.0, 0.1}) {
+    CheckAllIndices(rng_.Boolean(24 << 20, 0.5, null_probability));
+    CheckAllIndices(rng_.Int8(3 << 20, -100, 100, null_probability));
+    CheckAllIndices(rng_.Int64(400 << 10, -100, 100, null_probability));
+    CheckAllIndices(rng_.Decimal128(decimal128(20, 2), 200 << 10, null_probability));
+    CheckAllIndices(rng_.FixedSizeBinary(400 << 10, 9, null_probability));
+  }
+}
+
+TEST_F(TestTakeKernelFewFromManyChunks, BinaryLike) {
+  for (const double null_probability : {0.0, 0.1}) {
+    CheckAllIndices(rng_.String(200 << 10, 0, 32, null_probability));
+    CheckAllIndices(rng_.LargeString(200 << 10, 0, 32, null_probability));
+  }
+}
+
+TEST_F(TestTakeKernelFewFromManyChunks, Extension) {
+  auto storage = rng_.FixedSizeBinary(200 << 10, 16);
+  CheckAllIndices(ExtensionType::WrapArray(extension::uuid(), storage));
+}
+
+TEST_F(TestTakeKernelFewFromManyChunks, DifferentDictionaries) {
+  const int64_t length = 1 << 20;
+  ArrayVector chunks;
+  for (const auto& values_json : {R"(["a", "b"])", R"(["c", "b", "a"])", R"(["d"])"}) {
+    auto values = ArrayFromJSON(utf8(), values_json);
+    auto indices = rng_.Int32(length, 0, static_cast<int32_t>(values->length()) - 1, 0.1);
+    ASSERT_OK_AND_ASSIGN(auto chunk, DictionaryArray::FromArrays(
+                                         dictionary(int32(), utf8()), indices, values));
+    chunks.push_back(std::move(chunk));
+  }
+  auto indices = rng_.Int64(100, 0, 3 * length - 1, 0.1);
+  ASSERT_OK_AND_ASSIGN(auto actual,
+                       TakeCAC(std::make_shared<ChunkedArray>(chunks), indices));
+  ValidateOutput(actual);
+  // The dictionary may have its values in another order: compare the decoded values
+  ASSERT_OK_AND_ASSIGN(auto concatenated, Concatenate(chunks));
+  ASSERT_OK_AND_ASSIGN(auto expected, TakeAAA(*concatenated, *indices));
+  ASSERT_OK_AND_ASSIGN(auto expected_decoded, Cast(*expected, utf8()));
+  ASSERT_OK_AND_ASSIGN(auto actual_decoded,
+                       Cast(*actual.chunked_array()->chunk(0), utf8()));
+  AssertArraysEqual(*expected_decoded, *actual_decoded, /*verbose=*/true);
 }
 
 TEST(TestTakeKernelWithTable, TakeTable) {

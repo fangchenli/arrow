@@ -49,6 +49,8 @@ struct FilterParams {
 
 constexpr double kDefaultTakeSelectionFactor = 1.0;
 constexpr double kSmallTakeSelectionFactor = 0.05;
+// For large inputs (see TakeLargeSetArgs)
+constexpr double kVerySmallTakeSelectionFactor = 0.001;
 
 std::vector<int64_t> g_data_sizes = {kL2Size};
 
@@ -551,6 +553,42 @@ static void TakeChunkedFlatInt64FewMonotonicIndices(benchmark::State& state) {
           /*num_chunks=*/100, /*chunk_indices_too=*/false);
 }
 
+static void TakeLargeChunkedFlatInt64FewRandomIndicesNoNulls(benchmark::State& state) {
+  TakeBenchmark(state, /*selection_factor=*/kVerySmallTakeSelectionFactor,
+                /*indices_with_nulls=*/false)
+      .ChunkedInt64(/*num_chunks=*/100, /*chunk_indices_too=*/false);
+}
+
+static void TakeLargeChunkedFlatInt64FewRandomIndicesWithNulls(benchmark::State& state) {
+  TakeBenchmark(state, /*selection_factor=*/kVerySmallTakeSelectionFactor,
+                /*indices_with_nulls=*/true)
+      .ChunkedInt64(/*num_chunks=*/100, /*chunk_indices_too=*/false);
+}
+
+static void TakeLargeChunkedFlatInt64FewMonotonicIndices(benchmark::State& state) {
+  TakeBenchmark(state, /*selection_factor=*/kVerySmallTakeSelectionFactor,
+                /*indices_with_nulls=*/false, /*monotonic=*/true)
+      .ChunkedInt64(/*num_chunks=*/100, /*chunk_indices_too=*/false);
+}
+
+static void TakeLargeChunkedFlatStringFewRandomIndicesNoNulls(benchmark::State& state) {
+  TakeBenchmark(state, /*selection_factor=*/kVerySmallTakeSelectionFactor,
+                /*indices_with_nulls=*/false)
+      .ChunkedString(/*num_chunks=*/100, /*chunk_indices_too=*/false);
+}
+
+static void TakeLargeChunkedFlatStringFewRandomIndicesWithNulls(benchmark::State& state) {
+  TakeBenchmark(state, /*selection_factor=*/kVerySmallTakeSelectionFactor,
+                /*indices_with_nulls=*/true)
+      .ChunkedString(/*num_chunks=*/100, /*chunk_indices_too=*/false);
+}
+
+static void TakeLargeChunkedFlatStringFewMonotonicIndices(benchmark::State& state) {
+  TakeBenchmark(state, /*selection_factor=*/kVerySmallTakeSelectionFactor,
+                /*indices_with_nulls=*/false, /*monotonic=*/true)
+      .ChunkedString(/*num_chunks=*/100, /*chunk_indices_too=*/false);
+}
+
 void FilterSetArgs(benchmark::internal::Benchmark* bench) {
   for (int64_t size : g_data_sizes) {
     for (int i = 0; i < static_cast<int>(g_filter_params.size()); ++i) {
@@ -595,6 +633,13 @@ void TakeSetArgs(benchmark::internal::Benchmark* bench) {
     for (auto nulls : std::vector<ArgsType>({1000, 10, 2, 1, 0})) {
       bench->Args({static_cast<ArgsType>(size), nulls});
     }
+  }
+}
+
+// Inputs that are much larger than the caches, where concatenating the chunks is slow
+void TakeLargeSetArgs(benchmark::internal::Benchmark* bench) {
+  for (auto nulls : std::vector<ArgsType>({1000, 10, 0})) {
+    bench->Args({static_cast<ArgsType>(32 * 1024 * 1024), nulls});
   }
 }
 
@@ -645,6 +690,12 @@ BENCHMARK(TakeChunkedFlatInt64RandomIndicesWithNulls)->Apply(TakeSetArgs);
 BENCHMARK(TakeChunkedFlatInt64FewRandomIndicesWithNulls)->Apply(TakeSetArgs);
 BENCHMARK(TakeChunkedFlatInt64MonotonicIndices)->Apply(TakeSetArgs);
 BENCHMARK(TakeChunkedFlatInt64FewMonotonicIndices)->Apply(TakeSetArgs);
+BENCHMARK(TakeLargeChunkedFlatInt64FewRandomIndicesNoNulls)->Apply(TakeLargeSetArgs);
+BENCHMARK(TakeLargeChunkedFlatInt64FewRandomIndicesWithNulls)->Apply(TakeLargeSetArgs);
+BENCHMARK(TakeLargeChunkedFlatInt64FewMonotonicIndices)->Apply(TakeLargeSetArgs);
+BENCHMARK(TakeLargeChunkedFlatStringFewRandomIndicesNoNulls)->Apply(TakeLargeSetArgs);
+BENCHMARK(TakeLargeChunkedFlatStringFewRandomIndicesWithNulls)->Apply(TakeLargeSetArgs);
+BENCHMARK(TakeLargeChunkedFlatStringFewMonotonicIndices)->Apply(TakeLargeSetArgs);
 
 }  // namespace compute
 }  // namespace arrow
