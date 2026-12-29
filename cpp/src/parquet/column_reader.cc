@@ -30,6 +30,7 @@
 #include <utility>
 #include <vector>
 
+#include "arrow/array/array_dict.h"
 #include "arrow/array/builder_binary.h"
 #include "arrow/array/builder_dict.h"
 #include "arrow/chunked_array.h"
@@ -2918,9 +2919,11 @@ class ByteArrayChunkedRecordReader final
 
 /// Decodes byte array values into a ::arrow::BinaryDictionary32Builder.
 ///
-/// If the current decoder is dictionary encoded, the dictionary indices are
-/// decoded directly, otherwise the values are decoded and looked up in the
-/// builder's memo table.
+/// Dictionary indices are appended to the builder as they are, and the dictionary of the
+/// column chunk becomes the dictionary of the arrays, without hashing its values.
+///
+/// The values are only inserted into the builder's memo table when the column chunk goes
+/// on with pages of another encoding, whose values have to be looked up.
 class ValuesSinkByteArrayDict : private ValueSinkCursor {
  public:
   using value_type = ByteArray;
@@ -2948,9 +2951,11 @@ class ValuesSinkByteArrayDict : private ValueSinkCursor {
   void ReadValuesDense(auto& decoder, int32_t batch_size) {
     ReserveValues(batch_size);
     const int64_t decoded = [&]() -> int64_t {
-      if (auto* dict_decoder = dynamic_cast<BinaryDictDecoder*>(&decoder)) {
+      auto* dict_decoder = dynamic_cast<BinaryDictDecoder*>(&decoder);
+      if (dict_decoder != nullptr && append_indices_) {
         return dict_decoder->DecodeIndices(batch_size, builder_.get());
       }
+      InsertDictionary();
       return decoder.DecodeArrowNonNull(batch_size, builder_.get());
     }();
     set_values_count(values_count() + batch_size);
@@ -2961,10 +2966,12 @@ class ValuesSinkByteArrayDict : private ValueSinkCursor {
                         const uint8_t* valid_bits, int64_t valid_bits_offset) {
     ReserveValues(batch_size);
     const int64_t decoded = [&]() -> int64_t {
-      if (auto* dict_decoder = dynamic_cast<BinaryDictDecoder*>(&decoder)) {
+      auto* dict_decoder = dynamic_cast<BinaryDictDecoder*>(&decoder);
+      if (dict_decoder != nullptr && append_indices_) {
         return dict_decoder->DecodeIndicesSpaced(batch_size, null_count, valid_bits,
                                                  valid_bits_offset, builder_.get());
       }
+      InsertDictionary();
       return decoder.DecodeArrow(batch_size, null_count, valid_bits, valid_bits_offset,
                                  builder_.get());
     }();
@@ -2978,7 +2985,8 @@ class ValuesSinkByteArrayDict : private ValueSinkCursor {
     // The indices accumulated so far refer to the previous dictionary
     FlushBuilder();
     builder_->ResetFull();
-    decoder.InsertDictionary(builder_.get());
+    dictionary_ = decoder.GetDictionaryArray();
+    append_indices_ = true;
   }
 
   void DebugPrintState() { std::cout << "<values in builder>"; }
@@ -2994,12 +3002,33 @@ class ValuesSinkByteArrayDict : private ValueSinkCursor {
   using BinaryDictDecoder = DictDecoder<ByteArrayType>;
 
   std::unique_ptr<Builder> builder_;
+  /// The dictionary of the current column chunk, null once the builder has its values.
+  std::shared_ptr<::arrow::Array> dictionary_;
+  /// Whether the indices in the column chunk are those of the array being built.
+  bool append_indices_ = false;
   std::vector<std::shared_ptr<::arrow::Array>> result_chunks_;
+
+  /// Move the dictionary into the builder's memo table, to look up values in it.
+  void InsertDictionary() {
+    if (dictionary_ == nullptr) return;
+    PARQUET_THROW_NOT_OK(builder_->InsertMemoValues(*dictionary_));
+    if (builder_->dictionary_length() != dictionary_->length()) {
+      // The memo table dropped repeated values, so the indices do not refer to it.
+      FlushBuilder();
+      append_indices_ = false;
+    }
+    dictionary_ = nullptr;
+  }
 
   void FlushBuilder() {
     if (builder_->length() > 0) {
       std::shared_ptr<::arrow::Array> chunk;
       PARQUET_THROW_NOT_OK(builder_->Finish(&chunk));
+      if (dictionary_ != nullptr) {
+        chunk = std::make_shared<::arrow::DictionaryArray>(
+            chunk->type(),
+            checked_cast<const ::arrow::DictionaryArray&>(*chunk).indices(), dictionary_);
+      }
       result_chunks_.emplace_back(std::move(chunk));
 
       // Partial reset: the dictionary memo table is kept, so that the indices

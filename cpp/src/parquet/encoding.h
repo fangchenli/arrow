@@ -356,6 +356,12 @@ class DictDecoder : virtual public TypedDecoder<DType> {
   /// but do not append any indices
   virtual void InsertDictionary(::arrow::ArrayBuilder* builder) = 0;
 
+  /// \brief Get the dictionary values as an Arrow array, without copying them.
+  ///
+  /// The array stays valid after the decoder is destroyed.
+  /// Only implemented for BYTE_ARRAY types.
+  virtual std::shared_ptr<::arrow::Array> GetDictionaryArray() const = 0;
+
   /// \brief Decode only dictionary indices and append to dictionary
   /// builder. The builder must have had the dictionary from this decoder
   /// inserted already.

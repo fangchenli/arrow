@@ -5908,6 +5908,25 @@ void AsDictionary32Encoded(const Array& arr, std::shared_ptr<Array>* out) {
   ASSERT_OK(builder.Finish(out));
 }
 
+// Read the only column of a file as dictionaries, and compare its values
+void CheckReadDictionary(const std::shared_ptr<Buffer>& file, int64_t batch_size,
+                         const ChunkedArray& expected_dense) {
+  ARROW_SCOPED_TRACE("batch_size = ", batch_size);
+  ArrowReaderProperties properties = default_arrow_reader_properties();
+  properties.set_read_dictionary(0, true);
+  properties.set_batch_size(batch_size);
+  FileReaderBuilder builder;
+  ASSERT_OK(builder.Open(std::make_shared<BufferReader>(file)));
+  ASSERT_OK_AND_ASSIGN(auto reader, builder.properties(properties)->Build());
+  ASSERT_OK_AND_ASSIGN(auto batches, reader->GetRecordBatchReader());
+  ASSERT_OK_AND_ASSIGN(auto actual, batches->ToTable());
+  ASSERT_OK(actual->ValidateFull());
+  ASSERT_EQ(actual->column(0)->type()->id(), ::arrow::Type::DICTIONARY);
+  ASSERT_OK_AND_ASSIGN(auto dense,
+                       ::arrow::compute::Cast(actual->column(0), ::arrow::utf8()));
+  ::arrow::AssertChunkedEquivalent(expected_dense, *dense.chunked_array());
+}
+
 TEST_P(TestArrowReadDictionary, ReadWholeFileDict) {
   properties_.set_read_dictionary(0, true);
 
@@ -6002,6 +6021,29 @@ TEST_P(TestArrowReadDictionary, StreamReadWholeFileDict) {
   CheckStreamReadWholeFile(*expected_dense_);
 }
 
+TEST_P(TestArrowReadDictionary, FallbackToPlain) {
+  // The dictionary gets too large in the middle of the only row group, and the values
+  // of the plain pages have to be looked up in it.
+  options.num_rows = 10000;
+  options.num_row_groups = 1;
+  options.num_uniques = 1000;
+  GenerateData(GetParam());
+
+  auto writer_properties = WriterProperties::Builder()
+                               .dictionary_pagesize_limit(20000)
+                               ->data_pagesize(1000)
+                               ->write_batch_size(100)
+                               ->build();
+  auto sink = CreateOutputStream();
+  ASSERT_OK_NO_THROW(WriteTable(*expected_dense_, default_memory_pool(), sink,
+                                options.num_rows, writer_properties));
+  ASSERT_OK_AND_ASSIGN(buffer_, sink->Finish());
+
+  for (int64_t batch_size : {7, 1000, 9999, 100000}) {
+    CheckReadDictionary(buffer_, batch_size, *expected_dense_->column(0));
+  }
+}
+
 TEST_P(TestArrowReadDictionary, ReadWholeFileDense) {
   properties_.set_read_dictionary(0, false);
   WriteSimple();
@@ -6011,6 +6053,40 @@ TEST_P(TestArrowReadDictionary, ReadWholeFileDense) {
 INSTANTIATE_TEST_SUITE_P(
     ReadDictionary, TestArrowReadDictionary,
     ::testing::ValuesIn(TestArrowReadDictionary::null_probabilities()));
+
+TEST(TestArrowReadDictionaryPage, RepeatedValues) {
+  // The dictionary page holds the same value twice, which our writer does not produce:
+  // write other values of the same length, and replace them in the file.
+  for (bool fallback_to_plain : {false, true}) {
+    ARROW_SCOPED_TRACE("fallback_to_plain = ", fallback_to_plain);
+    auto table = ::arrow::TableFromJSON(
+        ::arrow::schema({::arrow::field("a", ::arrow::utf8())}),
+        {R"([["first"], ["other"], [null], ["third"], ["other"], ["third"], ["last"]])"});
+    auto expected = ::arrow::TableFromJSON(
+        ::arrow::schema({::arrow::field("a", ::arrow::utf8())}),
+        {R"([["first"], ["first"], [null], ["third"], ["first"], ["third"], ["last"]])"});
+
+    WriterProperties::Builder writer_properties;
+    writer_properties.disable_statistics()->write_batch_size(1);
+    if (fallback_to_plain) {
+      // Reached with the third value
+      writer_properties.dictionary_pagesize_limit(25);
+    }
+    auto sink = CreateOutputStream();
+    ASSERT_OK_NO_THROW(WriteTable(*table, default_memory_pool(), sink, table->num_rows(),
+                                  writer_properties.build()));
+    ASSERT_OK_AND_ASSIGN(auto buffer, sink->Finish());
+    std::string file = buffer->ToString();
+    for (size_t pos = file.find("other"); pos != std::string::npos;
+         pos = file.find("other", pos)) {
+      file.replace(pos, 5, "first");
+    }
+
+    for (int64_t batch_size : {1, 2, 3, 100}) {
+      CheckReadDictionary(Buffer::FromString(file), batch_size, *expected->column(0));
+    }
+  }
+}
 
 TEST(TestArrowWriteDictionaries, ChangingDictionaries) {
   constexpr int num_unique = 50;

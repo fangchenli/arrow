@@ -987,6 +987,8 @@ class DictDecoderImpl : public TypedDecoderImpl<Type>, public DictDecoder<Type> 
 
   void InsertDictionary(::arrow::ArrayBuilder* builder) override;
 
+  std::shared_ptr<::arrow::Array> GetDictionaryArray() const override;
+
   int DecodeIndicesSpaced(int num_values, int null_count, const uint8_t* valid_bits,
                           int64_t valid_bits_offset,
                           ::arrow::ArrayBuilder* builder) override {
@@ -1296,6 +1298,18 @@ int DictDecoderImpl<Type>::DecodeArrow(
 }
 
 template <typename Type>
+std::shared_ptr<::arrow::Array> DictDecoderImpl<Type>::GetDictionaryArray() const {
+  ParquetException::NYI("GetDictionaryArray only implemented for BYTE_ARRAY types");
+}
+
+template <>
+std::shared_ptr<::arrow::Array> DictDecoderImpl<ByteArrayType>::GetDictionaryArray()
+    const {
+  return std::make_shared<::arrow::BinaryArray>(dictionary_length_, byte_array_offsets_,
+                                                byte_array_data_);
+}
+
+template <typename Type>
 void DictDecoderImpl<Type>::InsertDictionary(::arrow::ArrayBuilder* builder) {
   ParquetException::NYI("InsertDictionary only implemented for BYTE_ARRAY types");
 }
@@ -1303,11 +1317,7 @@ void DictDecoderImpl<Type>::InsertDictionary(::arrow::ArrayBuilder* builder) {
 template <>
 void DictDecoderImpl<ByteArrayType>::InsertDictionary(::arrow::ArrayBuilder* builder) {
   auto binary_builder = checked_cast<::arrow::BinaryDictionary32Builder*>(builder);
-
-  // Make a BinaryArray referencing the internal dictionary data
-  auto arr = std::make_shared<::arrow::BinaryArray>(
-      dictionary_length_, byte_array_offsets_, byte_array_data_);
-  PARQUET_THROW_NOT_OK(binary_builder->InsertMemoValues(*arr));
+  PARQUET_THROW_NOT_OK(binary_builder->InsertMemoValues(*GetDictionaryArray()));
 }
 
 class DictByteArrayDecoderImpl : public DictDecoderImpl<ByteArrayType> {
